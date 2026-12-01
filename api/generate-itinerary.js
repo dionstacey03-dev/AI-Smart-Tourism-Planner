@@ -24,6 +24,56 @@ const itinerarySchema = {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const RATE_MAX_REQUESTS = 10;
+const RATE_MAX_BUCKETS = 5000;
+const rateBuckets = new Map();
+
+function isRateLimited(request, response) {
+  const forwarded = request.headers?.["x-forwarded-for"];
+  const forwardedIp = Array.isArray(forwarded)
+    ? forwarded[0]
+    : String(forwarded || "").split(",")[0];
+  const ip = String(request.ip || forwardedIp || request.socket?.remoteAddress || "unknown")
+    .trim()
+    .slice(0, 128);
+  const now = Date.now();
+  let bucket = rateBuckets.get(ip);
+
+  if (bucket && now >= bucket.resetAt) {
+    rateBuckets.delete(ip);
+    bucket = undefined;
+  }
+
+  if (!bucket) {
+    if (rateBuckets.size >= RATE_MAX_BUCKETS) {
+      for (const [key, value] of rateBuckets) {
+        if (now >= value.resetAt) rateBuckets.delete(key);
+      }
+    }
+    if (rateBuckets.size >= RATE_MAX_BUCKETS) {
+      response.setHeader("RateLimit-Limit", String(RATE_MAX_REQUESTS));
+      response.setHeader("RateLimit-Remaining", "0");
+      response.setHeader("Retry-After", String(Math.ceil(RATE_WINDOW_MS / 1000)));
+      response.status(429).json({ error: "Rate limiter capacity reached. Please retry later." });
+      return true;
+    }
+    bucket = { count: 0, resetAt: now + RATE_WINDOW_MS };
+    rateBuckets.set(ip, bucket);
+  }
+
+  bucket.count += 1;
+  response.setHeader("RateLimit-Limit", String(RATE_MAX_REQUESTS));
+  response.setHeader("RateLimit-Remaining", String(Math.max(0, RATE_MAX_REQUESTS - bucket.count)));
+  response.setHeader("RateLimit-Reset", String(Math.ceil(bucket.resetAt / 1000)));
+  if (bucket.count > RATE_MAX_REQUESTS) {
+    response.setHeader("Retry-After", String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+    response.status(429).json({ error: "Too many itinerary requests. Please wait before trying again." });
+    return true;
+  }
+  return false;
+}
+
 async function requestGemini(apiKey, prompt) {
   const endpoint =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent";
@@ -87,6 +137,8 @@ export default async function handler(request, response) {
     response.setHeader("Allow", "POST");
     return response.status(405).json({ error: "Method not allowed." });
   }
+
+  if (isRateLimited(request, response)) return;
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
